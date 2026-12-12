@@ -1,73 +1,70 @@
-# NOVO K25 Curtain — Home Assistant local integration
+# NOVO K25 窗帘 —— Home Assistant 本地集成
 
-Local control for the **NOVO / 乐屋 K25** tubular curtain motor (Xiaomi BLE Mesh,
-`novo.curtain.k25`, Mi Home name “高端AI智能卷帘”) from Home Assistant — **no Xiaomi
-cloud, no extra Xiaomi Mesh gateway**. It talks to the device directly over BLE through an
-existing ESPHome / Kiosk Satellite Bluetooth proxy.
+> 简体中文 | [English](README.en.md)
 
-> This is a community reverse-engineering project. It is not affiliated with, endorsed by,
-> or supported by NOVO or Xiaomi. Use at your own risk.
+让 **乐屋 / NOVO K25** 管状窗帘电机（小米 BLE Mesh，`novo.curtain.k25`，米家名“高端AI智能卷帘”）
+在 Home Assistant 里获得**本地直连**控制——**不依赖米家云、不需要额外买小米 Mesh 网关**。
+通过现有的 ESPHome / Kiosk Satellite 蓝牙代理直接与该设备建立 BLE 连接。
 
-## Features
+> 这是一个社区逆向工程项目，与 NOVO、小米官方均无关联，也未获其背书或支持。请自行承担使用风险。
 
-- `cover` entity with **Open / Close / Stop**
-- **Set position** (0–100; 0 = fully closed, 100 = fully open)
-- **Read** current position, running state
-- Fully local; polled over a short BLE connection each cycle
+## 功能
 
-## Requirements
+- `cover` 实体，支持 **打开 / 关闭 / 停止**
+- **设置开合百分比**（0–100；0 = 全遮，100 = 全开）
+- **读取**当前位置、运行状态
+- 全程本地，每次操作/轮询走一次短 BLE 连接
 
-- Home Assistant 2024.1 or newer.
-- An ESPHome / Kiosk Satellite Bluetooth proxy reachable from HA, with **active GATT
-  connections** enabled (Kiosk Satellite ≥ 2026.8.53, or any ESP32 proxy).
-- The 32-byte **login key** for your curtain (see [docs/GET_LOGIN_KEY.md](docs/GET_LOGIN_KEY.md)).
-- `aioesphomeapi` (already provided by HA's ESPHome integration; declared in `manifest.json`).
+## 前置条件
 
-## Installation
+- Home Assistant 2024.1 或更新版本。
+- 一台 HA 可访问的 ESPHome / Kiosk Satellite 蓝牙代理，且**开启了主动 GATT 连接**
+  （Kiosk Satellite ≥ 2026.8.53，或任意 ESP32 代理）。
+- 该窗帘的 **32 字节登录密钥**（获取方法见 [docs/GET_LOGIN_KEY.md](docs/GET_LOGIN_KEY.md)）。
+- `aioesphomeapi`（HA 的 ESPHome 集成已自带；`manifest.json` 中已声明）。
 
-### Manual
-1. Copy `custom_components/novo_curtain/` into your HA `config/custom_components/` folder.
-2. Restart Home Assistant.
-3. **Settings → Devices & Services → Add Integration → “NOVO K25 Curtain”**.
+## 安装
 
-### HACS (custom repository)
-1. HACS → Integrations → ⋮ → Custom repositories → add this repo URL, category *Integration*.
-2. Install “NOVO K25 Curtain”, then restart and add the integration as above.
+### 手动
+1. 把 `custom_components/novo_curtain/` 复制到 HA 的 `config/custom_components/` 目录；
+2. 重启 Home Assistant；
+3. **设置 → 设备与服务 → 添加集成 → “NOVO K25 Curtain”**。
 
-## Configuration
+### HACS（自定义仓库）
+1. HACS → 集成 → 右上角 ⋮ → 自定义仓库 → 填入本仓库地址，类别选 *Integration*；
+2. 安装 “NOVO K25 Curtain”，重启后按上面步骤添加集成。
 
-| Field | Description | Example |
+## 配置项
+
+| 字段 | 说明 | 示例 |
 |---|---|---|
-| host | Bluetooth proxy IP | `<YOUR_PROXY_IP>` |
-| port | ESPHome API port | `6053` |
-| psk | ESPHome API encryption key (empty if none) | |
-| mac | Curtain BLE MAC | `<DEVICE_MAC>` |
-| login_key | 32-byte login key, 64 hex chars | `<LOGIN_KEY_HEX>` |
-| address_type | 0 = public address | `0` |
-| scan_interval | Polling interval (seconds) | `30` |
+| host | 蓝牙代理 IP 地址 | `<YOUR_PROXY_IP>` |
+| port | ESPHome API 端口 | `6053` |
+| psk | ESPHome API 加密密钥（无则留空） | |
+| mac | 窗帘 BLE MAC 地址 | `<DEVICE_MAC>` |
+| login_key | 32 字节登录密钥，64 位十六进制 | `<LOGIN_KEY_HEX>` |
+| address_type | 0 = 公共地址 | `0` |
+| scan_interval | 轮询间隔（秒） | `30` |
 
-The form validates by performing a real login before the entry is created.
+提交表单时会先做一次真实登录校验，通过后才创建条目。
 
-## How it works
+## 工作原理
 
-Short connection each cycle: BLE connect → discover the Xiaomi FE95 service handles
-(`0x0010` auth channel, `0x0016` transport) → ECDH (secp256r1) + HKDF login → carry
-**MIoT-BLE Spec v2** frames (`set_properties` / `get_properties`) encrypted with AES-128-CCM
-on `0x001a` / `0x001b`. Full protocol notes: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+每次操作走一次短连接：BLE 连接 → 发现小米 FE95 服务句柄（`0x0010` 认证通道、`0x0016` 传输通道）
+→ ECDH(secp256r1) + HKDF 登录 → 在 `0x001a` / `0x001b` 上用 AES-128-CCM 承载 **MIoT-BLE Spec v2**
+帧（`set_properties` / `get_properties`）控制电机与读取状态。完整协议说明见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
-## Limitations
+## 已知限制
 
-- Older Android Bluetooth proxies (Android ≤ 11, e.g. a repurposed tablet) support at most
-  **2 concurrent BLE links**. Don't keep the Mi Home app or a phone connected at the same time.
-- Two connections in quick succession can trip a short device/proxy cooldown. The integration
-  retries with backoff; raising `scan_interval` helps.
-- State is polled. Real-time push via `properties_changed` on `0x001b` could be added later.
+- 老款安卓蓝牙代理（Android ≤ 11，例如被复用的平板）最多支持 **2 条并发 BLE 连接**。
+  不要同时用米家 App 或手机连接该设备。
+- 两次连接过于频繁会触发设备/代理的短暂冷却。集成已内置重试与退避，必要时调大 `scan_interval`。
+- 状态以轮询为主。后续可利用 `0x001b` 上的 `properties_changed` 扩展为实时推送。
 
-## Disclaimer
+## 免责声明
 
-Reverse-engineered for interoperability with hardware you own. No warranty. Do not use this to
-access devices you are not authorised to control.
+本项目仅用于你所拥有硬件的互操作性逆向。不提供任何担保。请勿用它访问你无权控制的设备。
 
-## License
+## 许可证
 
-MIT — see [LICENSE](LICENSE).
+MIT —— 详见 [LICENSE](LICENSE)。
