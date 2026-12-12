@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import inspect
 import struct
+import time
 import zlib
 from contextlib import asynccontextmanager
 
@@ -274,15 +275,24 @@ class K25Client:
         self.login_key = login_key
         self.address_type = address_type
         self._lock = asyncio.Lock()
+        self._cli = None            # 复用同一个 ESPHome API 连接
+        self._last = 0.0            # 上一次 BLE 会话结束时刻(monotonic)
+        self._min_gap = 2.0         # 两次 BLE 会话最小间隔(秒)，防代理冷却 133
+        self._retries = 3
 
     @asynccontextmanager
     async def _session(self):
-        cli = APIClient(self.host, self.port, None, **_fit(APIClient.__init__, noise_psk=self.psk))
+        gap = self._min_gap - (time.monotonic() - self._last)
+        if gap > 0:
+            await asyncio.sleep(gap)
+        cli = await self._ensure_cli()
         try:
-            await cli.connect(login=True)
-        except TypeError:
-            await cli.connect()
-        try:
+            # 先清掉可能残留的旧链路（上次未彻底释放/被别的客户端占用），避免 GATT 133
+            try:
+                await cli.bluetooth_device_disconnect(self.addr)
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.3)
             info = await cli.device_info()
             flags = getattr(info, "bluetooth_proxy_feature_flags", 0) or 0
             st = asyncio.get_running_loop().create_future()
@@ -293,9 +303,9 @@ class K25Client:
 
             await cli.bluetooth_device_connect(
                 self.addr, on_state,
-                **_fit(cli.bluetooth_device_connect, timeout=25,
+                **_fit(cli.bluetooth_device_connect, timeout=15,
                       address_type=self.address_type, feature_flags=flags))
-            connected, _mtu, error = await asyncio.wait_for(st, 30)
+            connected, _mtu, error = await asyncio.wait_for(st, 20)
             if not connected or error:
                 raise RuntimeError(f"BLE 连接失败 error={error}")
 
@@ -337,19 +347,45 @@ class K25Client:
                 raise RuntimeError("登录失败（未收到 0x51）")
             yield s, session
         finally:
+            self._last = time.monotonic()
             try:
                 await cli.bluetooth_device_disconnect(self.addr)
             except Exception:  # noqa: BLE001
                 pass
+            # 给代理留时间真正释放 BLE 链路，避免下一次连接 error=133
+            await asyncio.sleep(0.8)
+
+    async def _ensure_cli(self):
+        """获取/复用同一个 ESPHome API 连接（避免每条命令重连代理）。"""
+        if self._cli is not None:
+            return self._cli
+        cli = APIClient(self.host, self.port, None, **_fit(APIClient.__init__, noise_psk=self.psk))
+        try:
+            await cli.connect(login=True)
+        except TypeError:
+            await cli.connect()
+        self._cli = cli
+        return cli
+
+    async def _drop_cli(self):
+        """丢弃当前 API 连接（连接级故障后调用，下次自动重建）。"""
+        cli = self._cli
+        self._cli = None
+        if cli is not None:
             try:
                 await cli.disconnect()
             except Exception:  # noqa: BLE001
                 pass
 
+    async def close(self):
+        """集成卸载时关闭底层连接。"""
+        async with self._lock:
+            await self._drop_cli()
+
     async def _run(self, motor: int | None = None, position: int | None = None) -> dict:
         async with self._lock:
             last_err = None
-            for attempt in range(3):
+            for attempt in range(self._retries):
                 try:
                     async with self._session() as (s, session):
                         ctr = 0
@@ -389,7 +425,15 @@ class K25Client:
                         }
                 except Exception as err:  # noqa: BLE001
                     last_err = err
-                    await asyncio.sleep(1.5 + attempt)
+                    msg = str(err)
+                    low = msg.lower()
+                    # 连接级故障（GATT 133 / 代理 EOF / 连接超时）→ 丢弃复用连接并拉长冷却
+                    if ("133" in msg or "eof" in low or "connect" in low
+                            or "timeout" in low or "error=19" in msg):
+                        await self._drop_cli()
+                        await asyncio.sleep(2.5 + attempt * 2.0)
+                    else:
+                        await asyncio.sleep(1.5 + attempt)
             raise last_err if last_err else RuntimeError("K25 控制失败")
 
     async def get_state(self) -> dict:

@@ -80,10 +80,14 @@ class NovoCurtainCover(CoordinatorEntity[NovoCurtainCoordinator], CoverEntity):
 
     async def _run_and_refresh(self, coro) -> None:
         try:
-            await coro
+            result = await coro
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("控制 K25 失败: %s", err)
-        await self.coordinator.async_request_refresh()
+            return
+        # 命令已在同一连接内读回状态，直接写入协调器；
+        # 不再触发额外的一次 BLE 连接（连续连接会让代理返回 133）。
+        if isinstance(result, dict):
+            self.coordinator.async_set_updated_data(result)
 
     async def async_open_cover(self, **kwargs) -> None:
         await self._run_and_refresh(self._client.open_cover())
