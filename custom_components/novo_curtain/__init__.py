@@ -40,11 +40,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = NovoCurtainCoordinator(
         hass, client, int(data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
     )
-    # 首次读取：失败也允许加入，实体先为未知，后续轮询恢复
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("首次读取 K25 状态失败（稍后重试）: %s", err)
+    # 关键：不要在 setup 里同步做第一次 BLE 连接+登录（会阻塞 HA 启动 ~30s）。
+    # 先用空数据让实体就绪（状态显示为 unknown），再在后台预热会话。
+    coordinator.async_set_updated_data({})
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "client": client,
@@ -52,6 +50,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def _warm_up() -> None:
+        try:
+            await coordinator.async_refresh()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("后台预热 K25 会话失败（将按轮询重试）: %s", err)
+
+    hass.async_create_task(_warm_up())
     return True
 
 
