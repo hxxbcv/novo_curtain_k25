@@ -1,0 +1,14 @@
+{
+  "domain": "novo_curtain",
+  "name": "NOVO K25 Curtain",
+  "version": "0.1.0",
+  "documentation": "https://github.com/OWNER/novo-k25-ha",
+  "issue_tracker": "https://github.com/OWNER/novo-k25-ha/issues",
+  "codeowners": ["@OWNER"],
+  "config_flow": true,
+  "iot_class": "local_polling",
+  "dependencies": [],
+  "requirements": ["aioesphomeapi>=42.0.0"],
+  "integration_type": "device",
+  "loggers": ["custom_components.novo_curtain"]
+}

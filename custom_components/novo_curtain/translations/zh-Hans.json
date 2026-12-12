@@ -1,0 +1,37 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "NOVO K25 窗帘",
+        "description": "通过 ESPHome / Kiosk Satellite 蓝牙代理本地直连窗帘。需要代理地址与 PSK、设备 MAC，以及 32 字节登录密钥。",
+        "data": {
+          "host": "代理 IP 地址",
+          "port": "API 端口",
+          "psk": "API 加密 PSK（无则留空）",
+          "mac": "设备 MAC 地址",
+          "login_key": "登录密钥（64 位十六进制）",
+          "address_type": "地址类型（0=公共）",
+          "scan_interval": "轮询间隔（秒）"
+        },
+        "data_description": {
+          "login_key": "指 32 字节静态 Mesh 登录密钥，不是云端 LTMK，也不是 16 字节 bindkey。",
+          "scan_interval": "老款安卓蓝牙代理（最多 2 条并发连接）建议保持 30 秒或以上。"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "无法连接或登录设备，请检查代理、PSK、MAC 与登录密钥。",
+      "invalid_auth": "登录密钥格式错误（应为 32 字节 / 64 位十六进制）。"
+    },
+    "abort": {
+      "already_configured": "该设备已配置。"
+    }
+  },
+  "entity": {
+    "cover": {
+      "curtain": {
+        "name": "窗帘"
+      }
+    }
+  }
+}

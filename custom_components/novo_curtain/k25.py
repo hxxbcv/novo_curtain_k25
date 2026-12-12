@@ -1,0 +1,408 @@
+"""NOVO K25 窗帘 —— 米家 BLE Mesh 本地协议（经 ESPHome/Kiosk Bluetooth Proxy）。
+
+协议来自真机抓包 + Frida 提取的登录密钥验证（见 docs/PROTOCOL.md）。
+纯 BLE 直连：connect → 登录(ECDH+confirm) → 0xF0 协商 → 加密数据帧 → 断开。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import inspect
+import struct
+import zlib
+from contextlib import asynccontextmanager
+
+try:
+    from aioesphomeapi import APIClient
+except ImportError:  # pragma: no cover
+    APIClient = None
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+SALT = b"miot-mesh-login-salt"
+INFO = b"miot-mesh-login-info"
+
+# 2.p.4 运行状态
+STATUS_MAP = {0: "closing", 1: "opening", 2: "stop"}
+
+
+def mac_to_int(mac: str) -> int:
+    """把 'AA:BB:CC:DD:EE:FF' 形式的 MAC 转成整数句柄（ESPHome 要求 int）。"""
+    c = str(mac).replace(":", "").replace("-", "").replace(".", "").strip()
+    if len(c) != 12:
+        raise ValueError(f"非法 MAC 地址: {mac}")
+    return int(c, 16)
+
+
+# ---------------------------------------------------------------- 基础
+def _fit(fn, **kw):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kw
+    if any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values()):
+        return kw
+    return {k: v for k, v in kw.items() if k in sig.parameters}
+
+
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    okm, t, i = b"", b"", 1
+    while len(okm) < length:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        okm += t
+        i += 1
+    return okm[:length]
+
+
+def crc32_le(data: bytes) -> bytes:
+    return struct.pack("<I", zlib.crc32(bytes(data)) & 0xFFFFFFFF)
+
+
+def derive_session(shared: bytes, login_key: bytes) -> bytes:
+    return hkdf_sha256(bytes(shared) + bytes(login_key), SALT, INFO, 64)
+
+
+def make_confirm(session: bytes, dev_pub64: bytes) -> bytes:
+    nonce = bytes(range(0x10, 0x1C))
+    return AESCCM(session[16:32], tag_length=4).encrypt(nonce, crc32_le(dev_pub64), None)
+
+
+def enc_record(session: bytes, counter: int, pt: bytes) -> bytes:
+    nonce = session[36:40] + b"\x00\x00\x00\x00" + struct.pack("<I", counter)
+    return struct.pack("<H", counter & 0xFFFF) + AESCCM(session[16:32], tag_length=4).encrypt(nonce, pt, None)
+
+
+def dec_record(session: bytes, seq: int, rec: bytes) -> bytes:
+    nonce = session[32:36] + b"\x00\x00\x00\x00" + struct.pack("<I", seq)
+    return AESCCM(session[0:16], tag_length=4).decrypt(nonce, rec[2:], None)
+
+
+def ec_new():
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def ec_pub64(priv) -> bytes:
+    return priv.public_key().public_bytes(serialization.Encoding.X962,
+                                          serialization.PublicFormat.UncompressedPoint)[1:]
+
+
+def ec_shared(priv, dev_pub64: bytes) -> bytes:
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + dev_pub64)
+    return priv.exchange(ec.ECDH(), peer)
+
+
+# ---------------------------------------------------------------- MIoT-BLE spec v2 帧
+def _hdr(total: int, tid: int, op: int) -> bytes:
+    return struct.pack("<H", (2 << 12) | (total & 0x0FFF)) + struct.pack("<H", tid) + bytes([op])
+
+
+def frame_exchange(tid: int = 1) -> bytes:
+    return _hdr(5, tid, 0xF0)
+
+
+def frame_get_status(tid: int = 2) -> bytes:
+    # 读 2.p.2(位置) / 2.p.3(反向) / 2.p.4(状态)。2.p.1 只写不可读，故不查。
+    body = bytes([3, 2, 2, 0, 2, 3, 0, 2, 4, 0])
+    return _hdr(5 + len(body), tid, 0x02) + body
+
+
+def frame_set(piid: int, val: int, tid: int = 3) -> bytes:
+    # set_properties 单属性，value 为 uint8
+    body = bytes([1, 2, piid & 0xFF, (piid >> 8) & 0xFF]) + struct.pack("<H", (1 << 12) | 1) + bytes([val & 0xFF])
+    return _hdr(5 + len(body), tid, 0x00) + body
+
+
+def parse_get_rsp(pt: bytes) -> dict[int, int]:
+    """解析 get_rsp: count, 每项 siid(1) piid(2LE) code(2LE) type_len(2LE) value(len)。"""
+    out: dict[int, int] = {}
+    if len(pt) < 6 or pt[4] != 0x03:
+        return out
+    body = pt[5:]
+    if not body:
+        return out
+    count = body[0]
+    i = 1
+    for _ in range(count):
+        if i + 7 > len(body):
+            break
+        siid = body[i]
+        piid = body[i + 1] | (body[i + 2] << 8)
+        code = body[i + 3] | (body[i + 4] << 8)
+        type_len = body[i + 5] | (body[i + 6] << 8)
+        vlen = type_len & 0x0FFF
+        val = body[i + 7:i + 7 + vlen]
+        i += 7 + vlen
+        if code != 0 or siid != 2 or not val:
+            continue
+        out[piid] = int.from_bytes(val, "big")
+    return out
+
+
+# ---------------------------------------------------------------- 连接内会话
+class _Sess:
+    def __init__(self, cli, addr):
+        self.cli = cli
+        self.addr = addr
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.by_handle: dict[int, str] = {}
+        self.h: dict[str, int] = {}
+        self.dead = False
+
+    def on_notify(self, handle: int, payload: bytes):
+        self.q.put_nowait((self.by_handle.get(handle, f"{handle:04x}"), bytes(payload)))
+
+    async def write(self, key: str, data: bytes):
+        h = self.h[key]
+        await self.cli.bluetooth_gatt_write(self.addr, h, data,
+                                            **_fit(self.cli.bluetooth_gatt_write, response=False))
+
+    async def wait(self, pred, timeout=8.0):
+        end = asyncio.get_running_loop().time() + timeout
+        while True:
+            remain = end - asyncio.get_running_loop().time()
+            if remain <= 0:
+                return None
+            try:
+                key, data = await asyncio.wait_for(self.q.get(), remain)
+            except asyncio.TimeoutError:
+                return None
+            if pred(key, data):
+                return (key, data)
+
+    async def mtu_pingpong(self):
+        for _ in range(6):
+            got = await self.wait(lambda k, d: k == "0016" and d[:3] == b"\x00\x00\x04", 6)
+            if not got:
+                return False
+            _, d = got
+            await self.write("0016", b"\x00\x00\x05" + d[3:])
+            if len(d) > 200:
+                return True
+        return True
+
+    async def parcel_send(self, pkg: int, payload: bytes, retries: int = 3):
+        cnt = max(1, (len(payload) + 199) // 200)
+        start = bytes([0, 0, 0, pkg, cnt, 0])
+        ack = None
+        for _ in range(retries):
+            await self.write("0016", start)
+            ack = await self.wait(lambda k, d: k == "0016" and d[:3] == b"\x00\x00\x01", 1.6)
+            if ack:
+                break
+            await asyncio.sleep(0.7)
+        if not ack:
+            return False
+        for idx in range(cnt):
+            chunk = payload[idx * 200:(idx + 1) * 200]
+            await self.write("0016", bytes([idx + 1, 0]) + chunk)
+        return True
+
+    async def recv_parcel(self, timeout=6.0):
+        got = await self.wait(lambda k, d: k == "0016" and d[:3] == b"\x00\x00\x02", timeout)
+        if not got:
+            return None, None
+        _, d = got
+        await self.write("0016", b"\x00\x00\x03\x00")
+        return d[3], d[4:]
+
+    async def login_ok(self, timeout=6.0):
+        got = await self.wait(lambda k, d: k == "0010" and d[:1] == b"\x51", timeout)
+        return bool(got)
+
+    async def data_send(self, rec: bytes):
+        await self.write("001a", b"\x00\x00\x00\x00\x01\x00")
+        if not await self.wait(lambda k, d: k == "001a" and d[:3] == b"\x00\x00\x01", 2.0):
+            return False
+        await self.write("001a", b"\x01\x00" + rec)
+        await self.wait(lambda k, d: k == "001a" and d[:3] == b"\x00\x00\x01", 2.0)
+        return True
+
+    async def collect(self, session: bytes, timeout: float):
+        out = []
+        end = asyncio.get_running_loop().time() + timeout
+        while True:
+            remain = end - asyncio.get_running_loop().time()
+            if remain <= 0:
+                break
+            got = await self.wait(
+                lambda k, d: k == "001b" and d[:3] == b"\x00\x00\x02" and len(d) >= 8, max(0.1, remain))
+            if not got:
+                break
+            _, d = got
+            seq = struct.unpack("<H", d[4:6])[0]
+            rec = d[4:]
+            await self.write("001b", b"\x00\x00\x03\x00")
+            try:
+                out.append(dec_record(session, seq, rec))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+
+def _uuid_matches(u: str, n: str) -> bool:
+    u = u.lower().replace("-", "")
+    n = n.lower().replace("-", "")
+    if len(n) == 4:
+        return u[:8] in ("0000" + n, n + "0000") or u[4:8] == n
+    return u == n
+
+
+def _fmt_uuid(u) -> str:
+    if isinstance(u, str):
+        return u.lower()
+    raw = bytes(u)
+    if len(raw) == 2:
+        return f"{int.from_bytes(raw, 'little'):04x}"
+    if len(raw) == 16:
+        h = raw[::-1].hex()
+        return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+    return raw.hex()
+
+
+# ---------------------------------------------------------------- 对外客户端
+class K25Client:
+    def __init__(self, host: str, port: int, psk: str | None, mac_hex: int,
+                 login_key: bytes, address_type: int = 0):
+        self.host = host
+        self.port = port
+        self.psk = psk
+        self.addr = mac_hex
+        self.login_key = login_key
+        self.address_type = address_type
+        self._lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _session(self):
+        cli = APIClient(self.host, self.port, None, **_fit(APIClient.__init__, noise_psk=self.psk))
+        try:
+            await cli.connect(login=True)
+        except TypeError:
+            await cli.connect()
+        try:
+            info = await cli.device_info()
+            flags = getattr(info, "bluetooth_proxy_feature_flags", 0) or 0
+            st = asyncio.get_running_loop().create_future()
+
+            def on_state(connected, mtu, error):
+                if not st.done():
+                    st.set_result((connected, mtu, error))
+
+            await cli.bluetooth_device_connect(
+                self.addr, on_state,
+                **_fit(cli.bluetooth_device_connect, timeout=25,
+                      address_type=self.address_type, feature_flags=flags))
+            connected, _mtu, error = await asyncio.wait_for(st, 30)
+            if not connected or error:
+                raise RuntimeError(f"BLE 连接失败 error={error}")
+
+            svcs = await cli.bluetooth_gatt_get_services(self.addr)
+            s = _Sess(cli, self.addr)
+            for svc in svcs.services:
+                for ch in svc.characteristics:
+                    cu = _fmt_uuid(ch.uuid)
+                    for w in ("0004", "0010", "0016", "0017", "0018", "001a", "001b", "001c"):
+                        if w not in s.h and _uuid_matches(cu, w):
+                            s.h[w] = ch.handle
+                            s.by_handle[ch.handle] = w
+            if "0010" not in s.h or "0016" not in s.h:
+                raise RuntimeError(f"缺少关键特征: {s.h}")
+            for w in ("0010", "0016", "001a", "001b"):
+                if w in s.h:
+                    await cli.bluetooth_gatt_start_notify(self.addr, s.h[w], s.on_notify)
+
+            priv = ec_new()
+            await s.write("0010", b"\xa4")
+            await s.mtu_pingpong()
+            await asyncio.sleep(0.35)
+            await s.write("0010", b"\x50\x00\x00\x00")
+            await asyncio.sleep(0.25)
+            if not await s.parcel_send(3, ec_pub64(priv)):
+                await asyncio.sleep(0.4)
+                if not s.dead:
+                    await s.write("0010", b"\x50\x00\x00\x00")
+                await asyncio.sleep(0.4)
+            if not await s.parcel_send(3, ec_pub64(priv)):
+                raise RuntimeError("pkg3 公钥未被 ACK")
+            pkg, dev = await s.recv_parcel(6)
+            if pkg != 3 or not dev or len(dev) != 64:
+                raise RuntimeError("未收到设备公钥")
+            session = derive_session(ec_shared(priv, dev), self.login_key)
+            if not await s.parcel_send(5, make_confirm(session, dev)):
+                raise RuntimeError("confirm 未发出")
+            if not await s.login_ok(6):
+                raise RuntimeError("登录失败（未收到 0x51）")
+            yield s, session
+        finally:
+            try:
+                await cli.bluetooth_device_disconnect(self.addr)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await cli.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _run(self, motor: int | None = None, position: int | None = None) -> dict:
+        async with self._lock:
+            last_err = None
+            for attempt in range(3):
+                try:
+                    async with self._session() as (s, session):
+                        ctr = 0
+
+                        async def send(pt):
+                            nonlocal ctr
+                            await s.data_send(enc_record(session, ctr, pt))
+                            ctr += 1
+                            return await s.collect(session, 1.4)
+
+                        await send(frame_exchange(1))
+                        if motor is not None:
+                            await send(frame_set(1, motor, 2))
+                        if position is not None:
+                            await send(frame_set(2, max(0, min(100, position)), 2))
+                        vals: dict[int, int] = {}
+                        # 读状态：单次 get 偶发丢失回执，用多个 tid 重试直到拿到
+                        await asyncio.sleep(0.3)
+                        for gtid in (2, 3, 4, 5):
+                            pts = await send(frame_get_status(gtid))
+                            for pt in pts:
+                                vals.update(parse_get_rsp(pt))
+                            if vals.get(2) is not None or vals.get(4) is not None:
+                                break
+                            await asyncio.sleep(0.4)
+                        if (
+                            motor is None
+                            and position is None
+                            and vals.get(2) is None
+                            and vals.get(4) is None
+                        ):
+                            raise RuntimeError("读状态无回执，重连重试")
+                        return {
+                            "position": vals.get(2),
+                            "status": vals.get(4),
+                            "motor_reverse": vals.get(3),
+                        }
+                except Exception as err:  # noqa: BLE001
+                    last_err = err
+                    await asyncio.sleep(1.5 + attempt)
+            raise last_err if last_err else RuntimeError("K25 控制失败")
+
+    async def get_state(self) -> dict:
+        return await self._run()
+
+    async def open_cover(self) -> dict:
+        return await self._run(motor=1)
+
+    async def close_cover(self) -> dict:
+        return await self._run(motor=0)
+
+    async def stop_cover(self) -> dict:
+        return await self._run(motor=2)
+
+    async def set_position(self, position: int) -> dict:
+        return await self._run(position=position)

@@ -1,0 +1,37 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "NOVO K25 Curtain",
+        "description": "Connect the curtain locally through an ESPHome / Kiosk Satellite Bluetooth proxy. You need the proxy address and PSK, the device MAC, and the 32-byte login key.",
+        "data": {
+          "host": "Proxy IP address",
+          "port": "API port",
+          "psk": "API encryption PSK (leave empty if none)",
+          "mac": "Device MAC address",
+          "login_key": "Login key (64 hex characters)",
+          "address_type": "Address type (0 = public)",
+          "scan_interval": "Polling interval (seconds)"
+        },
+        "data_description": {
+          "login_key": "The 32-byte static Mesh login key, not the cloud LTMK or the 16-byte bindkey.",
+          "scan_interval": "Keep this at 30s or more on older Android Bluetooth proxies (max 2 concurrent links)."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect or log in to the device. Check the proxy, PSK, MAC and login key.",
+      "invalid_auth": "Invalid login key format (must be 32 bytes / 64 hex characters)."
+    },
+    "abort": {
+      "already_configured": "This device is already configured."
+    }
+  },
+  "entity": {
+    "cover": {
+      "curtain": {
+        "name": "Curtain"
+      }
+    }
+  }
+}

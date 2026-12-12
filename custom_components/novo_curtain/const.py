@@ -1,0 +1,25 @@
+"""NOVO K25 常量。"""
+from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SCAN_INTERVAL  # noqa: F401
+
+DOMAIN = "novo_curtain"
+
+CONF_PSK = "psk"
+CONF_MAC = "mac"
+CONF_LOGIN_KEY = "login_key"
+CONF_ADDRESS_TYPE = "address_type"
+
+DEFAULT_PORT = 6053
+DEFAULT_SCAN_INTERVAL = 30
+DEFAULT_ADDRESS_TYPE = 0
+
+PLATFORMS = ["cover"]
+
+# 2.p.4 运行状态
+STATUS_CLOSING = 0
+STATUS_OPENING = 1
+STATUS_STOP = 2
+
+# 2.p.1 电机控制
+MOTOR_CLOSE = 0
+MOTOR_OPEN = 1
+MOTOR_STOP = 2
