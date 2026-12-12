@@ -1,10 +1,16 @@
 """NOVO K25 窗帘 —— Home Assistant 集成入口。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PORT, CONF_SCAN_INTERVAL
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_PORT,
+    CONF_SCAN_INTERVAL,
+    EVENT_HOMEASSISTANT_STARTED,
+)
 from homeassistant.core import HomeAssistant
 
 from .const import (
@@ -52,12 +58,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def _warm_up() -> None:
-        try:
-            await coordinator.async_refresh()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("后台预热 K25 会话失败（将按轮询重试）: %s", err)
+        # 等 HA 完全启动、ESPHome 代理初始化完成后再动蓝牙，
+        # 避免在启动阶段和 ESPHome 集成抢同一个代理/蓝牙栈（否则会拖慢整体启动）。
+        await asyncio.sleep(8)
+        for _ in range(4):
+            try:
+                await coordinator.async_refresh()
+                if coordinator.last_update_success:
+                    return
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("预热 K25 会话失败: %s", err)
+            await asyncio.sleep(10)
 
-    hass.async_create_task(_warm_up())
+    def _schedule_warm_up() -> None:
+        hass.async_create_task(_warm_up())
+
+    if hass.is_running:
+        _schedule_warm_up()
+    else:
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, lambda _e: _schedule_warm_up())
+
     return True
 
 
