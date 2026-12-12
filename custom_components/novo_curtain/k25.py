@@ -223,16 +223,21 @@ class _Sess:
         return True
 
     async def collect(self, session: bytes, timeout: float):
+        """收集本轮下行帧；首帧最多等 1.0s，之后帧间静默 0.3s 即返回（降低时延）。"""
         out = []
         end = asyncio.get_running_loop().time() + timeout
+        first = True
         while True:
             remain = end - asyncio.get_running_loop().time()
             if remain <= 0:
                 break
+            w = 1.0 if first else 0.3
             got = await self.wait(
-                lambda k, d: k == "001b" and d[:3] == b"\x00\x00\x02" and len(d) >= 8, max(0.1, remain))
+                lambda k, d: k == "001b" and d[:3] == b"\x00\x00\x02" and len(d) >= 8,
+                max(0.05, min(w, remain)))
             if not got:
                 break
+            first = False
             _, d = got
             seq = struct.unpack("<H", d[4:6])[0]
             rec = d[4:]
@@ -266,8 +271,15 @@ def _fmt_uuid(u) -> str:
 
 # ---------------------------------------------------------------- 对外客户端
 class K25Client:
+    """常驻 BLE 会话的客户端。
+
+    首次控制时建立一条 BLE 链路并完成登录，之后**复用同一条链路**下发命令，
+    避免“每条命令都重连+重登录”带来的数秒时延与代理 133。
+    空闲超过 idle_timeout 秒自动断开以释放代理的连接槽位。
+    """
+
     def __init__(self, host: str, port: int, psk: str | None, mac_hex: int,
-                 login_key: bytes, address_type: int = 0):
+                 login_key: bytes, address_type: int = 0, idle_timeout: float = 180.0):
         self.host = host
         self.port = port
         self.psk = psk
@@ -275,88 +287,18 @@ class K25Client:
         self.login_key = login_key
         self.address_type = address_type
         self._lock = asyncio.Lock()
-        self._cli = None            # 复用同一个 ESPHome API 连接
-        self._last = 0.0            # 上一次 BLE 会话结束时刻(monotonic)
-        self._min_gap = 2.0         # 两次 BLE 会话最小间隔(秒)，防代理冷却 133
+        self._cli = None          # 复用的 ESPHome API(TCP) 连接
+        self._s = None            # 常驻 BLE 会话 _Sess
+        self._keys = None         # 常驻 session keys
+        self._ctr = 0             # 会话内上行计数器（同一登录会话必须连续递增）
+        self._last = 0.0          # 上次建链时刻(monotonic)
+        self._last_use = 0.0
+        self._min_gap = 2.0       # 两次“新建 BLE 链路”的最小间隔（防 133）
+        self._idle = idle_timeout
         self._retries = 3
 
-    @asynccontextmanager
-    async def _session(self):
-        gap = self._min_gap - (time.monotonic() - self._last)
-        if gap > 0:
-            await asyncio.sleep(gap)
-        cli = await self._ensure_cli()
-        try:
-            # 先清掉可能残留的旧链路（上次未彻底释放/被别的客户端占用），避免 GATT 133
-            try:
-                await cli.bluetooth_device_disconnect(self.addr)
-            except Exception:  # noqa: BLE001
-                pass
-            await asyncio.sleep(0.3)
-            info = await cli.device_info()
-            flags = getattr(info, "bluetooth_proxy_feature_flags", 0) or 0
-            st = asyncio.get_running_loop().create_future()
-
-            def on_state(connected, mtu, error):
-                if not st.done():
-                    st.set_result((connected, mtu, error))
-
-            await cli.bluetooth_device_connect(
-                self.addr, on_state,
-                **_fit(cli.bluetooth_device_connect, timeout=15,
-                      address_type=self.address_type, feature_flags=flags))
-            connected, _mtu, error = await asyncio.wait_for(st, 20)
-            if not connected or error:
-                raise RuntimeError(f"BLE 连接失败 error={error}")
-
-            svcs = await cli.bluetooth_gatt_get_services(self.addr)
-            s = _Sess(cli, self.addr)
-            for svc in svcs.services:
-                for ch in svc.characteristics:
-                    cu = _fmt_uuid(ch.uuid)
-                    for w in ("0004", "0010", "0016", "0017", "0018", "001a", "001b", "001c"):
-                        if w not in s.h and _uuid_matches(cu, w):
-                            s.h[w] = ch.handle
-                            s.by_handle[ch.handle] = w
-            if "0010" not in s.h or "0016" not in s.h:
-                raise RuntimeError(f"缺少关键特征: {s.h}")
-            for w in ("0010", "0016", "001a", "001b"):
-                if w in s.h:
-                    await cli.bluetooth_gatt_start_notify(self.addr, s.h[w], s.on_notify)
-
-            priv = ec_new()
-            await s.write("0010", b"\xa4")
-            await s.mtu_pingpong()
-            await asyncio.sleep(0.35)
-            await s.write("0010", b"\x50\x00\x00\x00")
-            await asyncio.sleep(0.25)
-            if not await s.parcel_send(3, ec_pub64(priv)):
-                await asyncio.sleep(0.4)
-                if not s.dead:
-                    await s.write("0010", b"\x50\x00\x00\x00")
-                await asyncio.sleep(0.4)
-            if not await s.parcel_send(3, ec_pub64(priv)):
-                raise RuntimeError("pkg3 公钥未被 ACK")
-            pkg, dev = await s.recv_parcel(6)
-            if pkg != 3 or not dev or len(dev) != 64:
-                raise RuntimeError("未收到设备公钥")
-            session = derive_session(ec_shared(priv, dev), self.login_key)
-            if not await s.parcel_send(5, make_confirm(session, dev)):
-                raise RuntimeError("confirm 未发出")
-            if not await s.login_ok(6):
-                raise RuntimeError("登录失败（未收到 0x51）")
-            yield s, session
-        finally:
-            self._last = time.monotonic()
-            try:
-                await cli.bluetooth_device_disconnect(self.addr)
-            except Exception:  # noqa: BLE001
-                pass
-            # 给代理留时间真正释放 BLE 链路，避免下一次连接 error=133
-            await asyncio.sleep(0.8)
-
+    # -- 底层连接管理 -------------------------------------------------
     async def _ensure_cli(self):
-        """获取/复用同一个 ESPHome API 连接（避免每条命令重连代理）。"""
         if self._cli is not None:
             return self._cli
         cli = APIClient(self.host, self.port, None, **_fit(APIClient.__init__, noise_psk=self.psk))
@@ -368,7 +310,6 @@ class K25Client:
         return cli
 
     async def _drop_cli(self):
-        """丢弃当前 API 连接（连接级故障后调用，下次自动重建）。"""
         cli = self._cli
         self._cli = None
         if cli is not None:
@@ -377,63 +318,165 @@ class K25Client:
             except Exception:  # noqa: BLE001
                 pass
 
-    async def close(self):
-        """集成卸载时关闭底层连接。"""
-        async with self._lock:
-            await self._drop_cli()
+    async def _drop_session(self):
+        s = self._s
+        self._s = None
+        self._keys = None
+        self._ctr = 0
+        cli = self._cli
+        if s is not None and cli is not None:
+            try:
+                await cli.bluetooth_device_disconnect(self.addr)
+            except Exception:  # noqa: BLE001
+                pass
 
+    async def _invalidate(self):
+        await self._drop_session()
+        await self._drop_cli()
+
+    async def _establish(self):
+        """建立 BLE 链路 + 登录，成功后常驻。调用方需持锁。"""
+        gap = self._min_gap - (time.monotonic() - self._last)
+        if gap > 0:
+            await asyncio.sleep(gap)
+        cli = await self._ensure_cli()
+        # 清掉代理上可能残留的旧链路
+        try:
+            await cli.bluetooth_device_disconnect(self.addr)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.3)
+
+        info = await cli.device_info()
+        flags = getattr(info, "bluetooth_proxy_feature_flags", 0) or 0
+        loop = asyncio.get_running_loop()
+        st = loop.create_future()
+        holder: dict = {}
+
+        def on_state(connected, mtu, error):
+            # 设备侧断开时，标记当前会话失效，下次访问自动重连
+            if not connected and holder.get("s") is not None:
+                holder["s"].dead = True
+            if not st.done():
+                st.set_result((connected, mtu, error))
+
+        await cli.bluetooth_device_connect(
+            self.addr, on_state,
+            **_fit(cli.bluetooth_device_connect, timeout=15,
+                  address_type=self.address_type, feature_flags=flags))
+        connected, _mtu, error = await asyncio.wait_for(st, 20)
+        if not connected or error:
+            raise RuntimeError(f"BLE 连接失败 error={error}")
+
+        svcs = await cli.bluetooth_gatt_get_services(self.addr)
+        s = _Sess(cli, self.addr)
+        holder["s"] = s
+        for svc in svcs.services:
+            for ch in svc.characteristics:
+                cu = _fmt_uuid(ch.uuid)
+                for w in ("0004", "0010", "0016", "0017", "0018", "001a", "001b", "001c"):
+                    if w not in s.h and _uuid_matches(cu, w):
+                        s.h[w] = ch.handle
+                        s.by_handle[ch.handle] = w
+        if "0010" not in s.h or "0016" not in s.h:
+            raise RuntimeError(f"缺少关键特征: {s.h}")
+        for w in ("0010", "0016", "001a", "001b"):
+            if w in s.h:
+                await cli.bluetooth_gatt_start_notify(self.addr, s.h[w], s.on_notify)
+
+        priv = ec_new()
+        await s.write("0010", b"\xa4")
+        await s.mtu_pingpong()
+        await asyncio.sleep(0.35)
+        await s.write("0010", b"\x50\x00\x00\x00")
+        await asyncio.sleep(0.25)
+        if not await s.parcel_send(3, ec_pub64(priv)):
+            await asyncio.sleep(0.4)
+            if not s.dead:
+                await s.write("0010", b"\x50\x00\x00\x00")
+            await asyncio.sleep(0.4)
+        if not await s.parcel_send(3, ec_pub64(priv)):
+            raise RuntimeError("pkg3 公钥未被 ACK")
+        pkg, dev = await s.recv_parcel(6)
+        if pkg != 3 or not dev or len(dev) != 64:
+            raise RuntimeError("未收到设备公钥")
+        session = derive_session(ec_shared(priv, dev), self.login_key)
+        if not await s.parcel_send(5, make_confirm(session, dev)):
+            raise RuntimeError("confirm 未发出")
+        if not await s.login_ok(6):
+            raise RuntimeError("登录失败（未收到 0x51）")
+
+        self._s = s
+        self._keys = session
+        self._ctr = 0
+        self._last = time.monotonic()
+        self._last_use = time.monotonic()
+        return s
+
+    async def _get(self):
+        """返回 (s, session)，必要时（重）建；空闲超时先断开。调用方需持锁。"""
+        if self._s is not None and (
+            self._s.dead or (time.monotonic() - self._last_use) > self._idle
+        ):
+            await self._drop_session()
+        if self._s is None:
+            await self._establish()
+        self._last_use = time.monotonic()
+        return self._s, self._keys
+
+    # -- 命令 ---------------------------------------------------------
     async def _run(self, motor: int | None = None, position: int | None = None) -> dict:
         async with self._lock:
             last_err = None
             for attempt in range(self._retries):
                 try:
-                    async with self._session() as (s, session):
-                        ctr = 0
+                    s, session = await self._get()
 
-                        async def send(pt):
-                            nonlocal ctr
-                            await s.data_send(enc_record(session, ctr, pt))
-                            ctr += 1
-                            return await s.collect(session, 1.4)
+                    async def send(pt):
+                        rec = enc_record(session, self._ctr, pt)
+                        self._ctr += 1
+                        await s.data_send(rec)
+                        return await s.collect(session, 1.2)
 
+                    # 每个登录会话开头发一次 0xF0 协议协商
+                    if self._ctr == 0:
                         await send(frame_exchange(1))
-                        if motor is not None:
-                            await send(frame_set(1, motor, 2))
-                        if position is not None:
-                            await send(frame_set(2, max(0, min(100, position)), 2))
-                        vals: dict[int, int] = {}
-                        # 读状态：单次 get 偶发丢失回执，用多个 tid 重试直到拿到
-                        await asyncio.sleep(0.3)
-                        for gtid in (2, 3, 4, 5):
-                            pts = await send(frame_get_status(gtid))
-                            for pt in pts:
-                                vals.update(parse_get_rsp(pt))
-                            if vals.get(2) is not None or vals.get(4) is not None:
-                                break
-                            await asyncio.sleep(0.4)
-                        if (
-                            motor is None
-                            and position is None
-                            and vals.get(2) is None
-                            and vals.get(4) is None
-                        ):
-                            raise RuntimeError("读状态无回执，重连重试")
-                        return {
-                            "position": vals.get(2),
-                            "status": vals.get(4),
-                            "motor_reverse": vals.get(3),
-                        }
+                    if motor is not None:
+                        await send(frame_set(1, motor, 2))
+                    if position is not None:
+                        await send(frame_set(2, max(0, min(100, position)), 2))
+                    vals: dict[int, int] = {}
+                    await asyncio.sleep(0.15)
+                    for gtid in (2, 3, 4, 5):
+                        pts = await send(frame_get_status(gtid))
+                        for pt in pts:
+                            vals.update(parse_get_rsp(pt))
+                        if vals.get(2) is not None or vals.get(4) is not None:
+                            break
+                        await asyncio.sleep(0.2)
+                    if (
+                        motor is None
+                        and position is None
+                        and vals.get(2) is None
+                        and vals.get(4) is None
+                    ):
+                        raise RuntimeError("读状态无回执")
+                    self._last_use = time.monotonic()
+                    return {
+                        "position": vals.get(2),
+                        "status": vals.get(4),
+                        "motor_reverse": vals.get(3),
+                    }
                 except Exception as err:  # noqa: BLE001
                     last_err = err
                     msg = str(err)
                     low = msg.lower()
-                    # 连接级故障（GATT 133 / 代理 EOF / 连接超时）→ 丢弃复用连接并拉长冷却
+                    await self._invalidate()
                     if ("133" in msg or "eof" in low or "connect" in low
                             or "timeout" in low or "error=19" in msg):
-                        await self._drop_cli()
-                        await asyncio.sleep(2.5 + attempt * 2.0)
+                        await asyncio.sleep(2.0 + attempt * 1.5)
                     else:
-                        await asyncio.sleep(1.5 + attempt)
+                        await asyncio.sleep(0.8 + attempt * 0.5)
             raise last_err if last_err else RuntimeError("K25 控制失败")
 
     async def get_state(self) -> dict:
@@ -450,3 +493,7 @@ class K25Client:
 
     async def set_position(self, position: int) -> dict:
         return await self._run(position=position)
+
+    async def close(self):
+        async with self._lock:
+            await self._invalidate()

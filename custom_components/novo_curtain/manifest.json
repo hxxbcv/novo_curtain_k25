@@ -1,7 +1,7 @@
 {
   "domain": "novo_curtain",
   "name": "NOVO K25 Curtain",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "documentation": "https://github.com/hxxbcv/novo_curtain_k25",
   "issue_tracker": "https://github.com/hxxbcv/novo_curtain_k25/issues",
   "codeowners": [
