@@ -293,9 +293,18 @@ class K25Client:
         self._ctr = 0             # 会话内上行计数器（同一登录会话必须连续递增）
         self._last = 0.0          # 上次建链时刻(monotonic)
         self._last_use = 0.0
-        self._min_gap = 2.0       # 两次“新建 BLE 链路”的最小间隔（防 133）
+        self._min_gap = 1.5       # 两次“新建 BLE 链路”的最小间隔（防 133）
         self._idle = idle_timeout
-        self._retries = 3
+        self._retries = 2
+
+    @property
+    def is_warm(self) -> bool:
+        """当前是否已有一条可复用的常驻 BLE 会话。"""
+        return (
+            self._s is not None
+            and not self._s.dead
+            and (time.monotonic() - self._last_use) < self._idle
+        )
 
     # -- 底层连接管理 -------------------------------------------------
     async def _ensure_cli(self):
@@ -362,9 +371,9 @@ class K25Client:
 
         await cli.bluetooth_device_connect(
             self.addr, on_state,
-            **_fit(cli.bluetooth_device_connect, timeout=15,
+            **_fit(cli.bluetooth_device_connect, timeout=12,
                   address_type=self.address_type, feature_flags=flags))
-        connected, _mtu, error = await asyncio.wait_for(st, 20)
+        connected, _mtu, error = await asyncio.wait_for(st, 12)
         if not connected or error:
             raise RuntimeError(f"BLE 连接失败 error={error}")
 

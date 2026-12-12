@@ -57,26 +57,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def _warm_up() -> None:
+    async def _warm_up(*_args) -> None:
         # 等 HA 完全启动、ESPHome 代理初始化完成后再动蓝牙，
         # 避免在启动阶段和 ESPHome 集成抢同一个代理/蓝牙栈（否则会拖慢整体启动）。
         await asyncio.sleep(8)
         for _ in range(4):
-            try:
-                await coordinator.async_refresh()
-                if coordinator.last_update_success:
-                    return
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("预热 K25 会话失败: %s", err)
+            data = await coordinator.async_warm_up()
+            if data:
+                return
             await asyncio.sleep(10)
 
-    def _schedule_warm_up() -> None:
-        hass.async_create_task(_warm_up())
-
     if hass.is_running:
-        _schedule_warm_up()
+        # 集成热重载（HA 已在运行）：安全地调度到事件循环
+        entry.async_create_task(hass, _warm_up())
     else:
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, lambda _e: _schedule_warm_up())
+        # HA 正在启动：注册异步监听，绝不在非事件循环线程里 create_task
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _warm_up)
+        )
 
     return True
 
