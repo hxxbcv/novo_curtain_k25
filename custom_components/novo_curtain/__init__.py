@@ -50,6 +50,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 先用空数据让实体就绪（状态显示为 unknown），再在后台预热会话。
     coordinator.async_set_updated_data({})
 
+    # 常驻长连接：登录会话永不过期，后台每 25s 心跳保活
+    client.keepalive_interval = 25.0
+
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "client": client,
         "coordinator": coordinator,
@@ -61,11 +64,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 等 HA 完全启动、ESPHome 代理初始化完成后再动蓝牙，
         # 避免在启动阶段和 ESPHome 集成抢同一个代理/蓝牙栈（否则会拖慢整体启动）。
         await asyncio.sleep(8)
-        for _ in range(4):
+        # 后台无限重试：窗帘靠电池供电、RSSI 常常只有 -85~-90dBm，
+        # 一次失败就放弃会导致实体永远“未知”。这里会一直重试直到长连接建立。
+        backoff = 5
+        while True:
             data = await coordinator.async_warm_up()
             if data:
+                _LOGGER.info("K25 常驻长连接已建立: %s", data)
                 return
-            await asyncio.sleep(10)
+            _LOGGER.debug("K25 预热未成功，%ss 后重试", backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120)
 
     if hass.is_running:
         # 集成热重载（HA 已在运行）：安全地调度到事件循环

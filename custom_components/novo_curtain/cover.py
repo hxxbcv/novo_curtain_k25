@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, STATUS_CLOSING, STATUS_OPENING
+from .const import DOMAIN, STATUS_CLOSING, STATUS_OPENING, STATUS_STOP
 from .coordinator import NovoCurtainCoordinator
 from .k25 import K25Client
 
@@ -78,8 +78,20 @@ class NovoCurtainCover(CoordinatorEntity[NovoCurtainCoordinator], CoverEntity):
     def is_closing(self) -> bool:
         return self._data.get("status") == STATUS_CLOSING
 
+    def _optimistic(self, position: int | None = None, status: int | None = None) -> None:
+        """命令发出前先更新一次界面，避免“点了没反应”的观感。"""
+        data = dict(self.coordinator.data or {})
+        if position is not None:
+            data["position"] = position
+        if status is not None:
+            data["status"] = status
+        if data:
+            self.coordinator.async_set_updated_data(data)
+
     async def _run_and_refresh(self, coro) -> None:
         try:
+            # BLE 建链/登录最多可能花十几秒（弱信号），期间先保持实体在 written 状态
+            self.async_write_ha_state()
             result = await coro
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("控制 K25 失败: %s", err)
@@ -90,16 +102,20 @@ class NovoCurtainCover(CoordinatorEntity[NovoCurtainCoordinator], CoverEntity):
             self.coordinator.async_set_updated_data(result)
 
     async def async_open_cover(self, **kwargs) -> None:
+        self._optimistic(position=100, status=STATUS_OPENING)
         await self._run_and_refresh(self._client.open_cover())
 
     async def async_close_cover(self, **kwargs) -> None:
+        self._optimistic(position=0, status=STATUS_CLOSING)
         await self._run_and_refresh(self._client.close_cover())
 
     async def async_stop_cover(self, **kwargs) -> None:
+        self._optimistic(status=STATUS_STOP)
         await self._run_and_refresh(self._client.stop_cover())
 
     async def async_set_cover_position(self, **kwargs) -> None:
         pos = kwargs.get(ATTR_POSITION)
         if pos is None:
             return
+        self._optimistic(position=int(pos))
         await self._run_and_refresh(self._client.set_position(int(pos)))

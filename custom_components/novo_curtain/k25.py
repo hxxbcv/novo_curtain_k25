@@ -279,7 +279,7 @@ class K25Client:
     """
 
     def __init__(self, host: str, port: int, psk: str | None, mac_hex: int,
-                 login_key: bytes, address_type: int = 0, idle_timeout: float = 180.0):
+                 login_key: bytes, address_type: int = 0, idle_timeout: float = None):
         self.host = host
         self.port = port
         self.psk = psk
@@ -294,8 +294,11 @@ class K25Client:
         self._last = 0.0          # 上次建链时刻(monotonic)
         self._last_use = 0.0
         self._min_gap = 1.5       # 两次“新建 BLE 链路”的最小间隔（防 133）
-        self._idle = idle_timeout
+        # 空闲超时：默认永不过期（长连接常驻），只有链路真的断了才重连
+        self._idle = idle_timeout if idle_timeout else 10 ** 9
         self._retries = 2
+        self.keepalive_interval = 25.0  # 后台心跳间隔(秒)，0=关闭
+        self._ka = None
 
     @property
     def is_warm(self) -> bool:
@@ -420,6 +423,7 @@ class K25Client:
         self._ctr = 0
         self._last = time.monotonic()
         self._last_use = time.monotonic()
+        self._start_keepalive()
         return s
 
     async def _get(self):
@@ -503,6 +507,39 @@ class K25Client:
     async def set_position(self, position: int) -> dict:
         return await self._run(position=position)
 
+    # -- KEEPALIVE：让链路真正长期在线 --------------------------------------
+    def _start_keepalive(self):
+        """启动后台心跳任务（同一会话只跑一个）。"""
+        old = getattr(self, "_ka", None)
+        if old is not None and not old.done():
+            return
+        self._ka = asyncio.get_running_loop().create_task(self._keepalive_loop())
+
+    async def _keepalive_loop(self):
+        interval = self.keepalive_interval
+        if not interval or interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            if self._s is None or self._s.dead:
+                return
+            try:
+                # 复用同一条链路轮询状态：既保活，又让状态保持刷新
+                await self.get_state()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("K25 keepalive 失败: %s", err)
+                if self._s is None:
+                    # 会话已断 → 下次用户操作或下一轮心跳重连
+                    return
+
     async def close(self):
+        ka = getattr(self, "_ka", None)
+        self._ka = None
+        if ka is not None and not ka.done():
+            ka.cancel()
+            try:
+                await ka
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         async with self._lock:
             await self._invalidate()
